@@ -1,0 +1,53 @@
+{
+ "kick": "How PACS works",
+ "flow": "spot · <b>tag</b> · grep",
+ "bg": "bg-02.png",
+ "cards": [
+  {
+   "num": "01",
+   "glyph": "eye",
+   "name": "Spot",
+   "l1": "coupled, distant,",
+   "l2": "and silent"
+  },
+  {
+   "num": "02",
+   "glyph": "flag",
+   "name": "Mint",
+   "l1": "next free number",
+   "l2": "one YAML row each"
+  },
+  {
+   "num": "03",
+   "glyph": "code",
+   "name": "Tag",
+   "l1": "comment at anchor",
+   "l2": "<span class=\"hi\">not exhaustive</span>",
+   "hero": true,
+   "tag": "floor, not ceiling"
+  },
+  {
+   "num": "04",
+   "glyph": "lock",
+   "name": "Gate",
+   "l1": "a file's registry",
+   "l2": "read in full first"
+  },
+  {
+   "num": "05",
+   "glyph": "search",
+   "name": "Consume",
+   "l1": "grep past the list",
+   "l2": "add new sites back"
+  },
+  {
+   "num": "06",
+   "glyph": "listchecks",
+   "name": "Report",
+   "l1": "codes you touched",
+   "l2": "and sites checked"
+  }
+ ],
+ "footL": "bugs that never throw",
+ "footR": "stable codes, <b>never reused</b>"
+}
