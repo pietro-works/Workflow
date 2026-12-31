@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""clog: the only writer and reader of .change-log.tsv (and .run-log.tsv).
+
+Agents never hand-assemble rows. They hand clog a JSON object; clog fills
+defaults, flattens tabs and newlines, redacts, validates, locks and appends
+in one write. Reads stay bounded: tail, filter by path, distinct invariants.
+
+  clog add [--json JSON] [--root DIR] [--dry-run]   JSON object or array; stdin if no --json
+  clog tail [-n N] [--path P] [--id X] [--grep T] [--since YYYY-MM-DD] [--runs] [--wide]
+  clog invariants --path P [--runs]
+  clog check [--staged] [--file F]
+  clog repair [--file F] [--apply]
+  clog schema
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+FIELDS = ("ts op path scope change_id parent_id intent anchor before after "
+          "invariant risk impact verify result rollback comment").split()
+OPS = ("A", "M", "D", "R")
+RISKS = ("low", "med", "high")
+IMPACTS = ("behavior", "ui", "test", "docs", "cleanup", "deploy", "safety", "config", "data")
+REQUIRED = ("path", "intent", "after", "verify", "result")
+EXTRA_KEYS = ("supersedes", "log")
+MAIN_LOG, RUN_LOG = ".change-log.tsv", ".run-log.tsv"
+CAP = 600          # max chars per free-text field; longer is cut loudly
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z$")
+RESULT_RE = re.compile(r"^(pass|fail|not-run:\S.*)$")
+RUNS_RE = re.compile(r"(^|/)runs/")
+HOME = os.path.expanduser("~")
+SECRETS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
+    re.compile(r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
+               r"|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}"
+               r"|AIza[0-9A-Za-z_-]{30,})"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b(\s*[=:]\s*)[A-Za-z0-9_\-./+=]{12,}"),
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+]
+IMPACT_ALIAS = {"bug": "behavior", "engine": "behavior", "reliability": "behavior",
+                "prompt": "config", "meta": "docs", "status": "docs"}
+
+
+def die(msg, code=2):
+    print(f"clog: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git(root, *args):
+    try:
+        return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def find_root(start):
+    r = git(start, "rev-parse", "--show-toplevel")
+    if r and r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    d = os.path.abspath(start)
+    while True:
+        if os.path.exists(os.path.join(d, MAIN_LOG)):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return os.path.abspath(start)
+        d = up
+
+
+def clean(value):
+    """Flatten to one line, redact, trim. Never fails."""
+    s = "" if value is None else str(value)
+    s = re.sub(r"[\t\r\n\v\f]+", " ", s)
+    s = s.replace(HOME, "~")
+    for i, rx in enumerate(SECRETS):
+        if i == 2:
+            s = rx.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", s)
+        elif i == 3:
+            s = rx.sub("[email]", s)
+        else:
+            s = rx.sub("[redacted]", s)
+    return re.sub(r" {2,}", " ", s).strip()
+
+
+def infer_impact(path):
+    p = path.lower()
+    if RUNS_RE.search(p):
+        return "data"
+    if re.search(r"(^|/)(tests?|__tests__)/|[._-]test\.|_test\.|\.spec\.", p):
+        return "test"
+    if p.endswith((".md", ".txt", ".rst")):
+        return "docs"
+    if p.endswith((".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".env.example")):
+        return "config"
+    return "behavior"
+
+
+def infer_op(root, path):
+    full = os.path.join(root, path)
+    if not os.path.lexists(full):
+        return "D"
+    r = git(root, "ls-files", "--error-unmatch", "--", path)
+    if r is not None and r.returncode not in (0, None) and git(root, "rev-parse", "--git-dir").returncode == 0:
+        return "A"
+    return "M"
+
+
+def normalize_result(res, verify):
+    """pass|fail|not-run:<reason>; detail after the word moves to verify."""
+    res = res.strip()
+    m = re.match(r"^(pass|fail)\b[\s:;,.()-]*(.*)$", res, re.I)
+    if m:
+        word, rest = m.group(1).lower(), m.group(2).strip(" )")
+        return word, (f"{verify} => {rest}" if rest else verify)
+    m = re.match(r"^not[- ]run\b[\s:;,.(-]*(.*)$", res, re.I)
+    if m:
+        reason = m.group(1).strip(" )") or "unspecified"
+        return f"not-run:{reason}", verify
+    return None, verify
+
+
+def build_rows(objs, root, now):
+    if isinstance(objs, dict):
+        objs = [objs]
+    if not isinstance(objs, list) or not objs or not all(isinstance(o, dict) for o in objs):
+        die("input must be a JSON object or a non-empty array of objects")
+    shared_id = "c" + hashlib.sha1(json.dumps(objs, sort_keys=True).encode() + now.encode()).hexdigest()[:7]
+    out = []
+    for n, o in enumerate(objs, 1):
+        unknown = sorted(set(o) - set(FIELDS) - set(EXTRA_KEYS))
+        if unknown:
+            die(f"row {n}: unknown key(s) {unknown}; allowed: {' '.join(FIELDS + list(EXTRA_KEYS))}")
+        missing = [k for k in REQUIRED if not clean(o.get(k))]
+        if missing:
+            die(f"row {n}: missing required {missing}")
+        r = {k: clean(o.get(k, "")) for k in FIELDS}
+        path = r["path"]
+        if os.path.isabs(os.path.expanduser(path)):
+            ap = os.path.realpath(os.path.expanduser(path))
+            rr = os.path.realpath(root)
+            if ap.startswith(rr + os.sep):
+                path = os.path.relpath(ap, rr)
+        r["path"] = clean(path)
+        r["ts"] = r["ts"] or now
+        if not TS_RE.match(r["ts"]):
+            die(f"row {n}: ts must look like 2026-01-31T12:00:00Z")
+        r["op"] = (r["op"] or infer_op(root, r["path"])).upper()
+        r["risk"] = (r["risk"] or "low").lower()
+        r["impact"] = (r["impact"] or infer_impact(r["path"])).lower()
+        r["change_id"] = r["change_id"] or shared_id
+        for k in ("scope", "parent_id", "anchor", "before", "invariant", "rollback"):
+            r[k] = r[k] or "-"
+        res, r["verify"] = normalize_result(r["result"], r["verify"])
+        if res is None:
+            die(f"row {n}: result must be pass, fail or not-run:<reason>, got {r['result']!r}")
+        r["result"] = res
+        for k, allowed in (("op", OPS), ("risk", RISKS), ("impact", IMPACTS)):
+            if r[k] not in allowed:
+                die(f"row {n}: {k}={r[k]!r} not in {'|'.join(allowed)}")
+        if o.get("supersedes"):
+            r["comment"] = (r["comment"] + " " if r["comment"] else "") + "supersedes:" + clean(o["supersedes"])
+        for k in FIELDS:
+            if len(r[k]) > CAP:
+                print(f"clog: row {n}: {k} cut from {len(r[k])} to {CAP} chars", file=sys.stderr)
+                r[k] = r[k][:CAP - 1] + "~"
+        log = o.get("log") or ("runs" if r["impact"] == "data" and RUNS_RE.search(r["path"]) else "main")
+        if log not in ("main", "runs"):
+            die(f"row {n}: log must be main or runs")
+        out.append((RUN_LOG if log == "runs" else MAIN_LOG, "\t".join(r[k] for k in FIELDS)))
+    return out
+
+
+def append(path, lines):
+    data = "".join(line + "\n" for line in lines).encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        size = os.fstat(fd).st_size
+        if size:
+            with open(path, "rb") as f:
+                f.seek(size - 1)
+                if f.read(1) != b"\n":
+                    data = b"\n" + data
+        os.write(fd, data)
+        with open(path, "rb") as f:
+            return f.read().count(b"\n")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def cmd_add(args, root):
+    raw = opt(args, "--json")
+    raw = raw if raw is not None else sys.stdin.read()
+    try:
+        objs = json.loads(raw)
+    except ValueError as e:
+        die(f"bad JSON: {e}")
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rows = build_rows(objs, root, now)
+    if "--dry-run" in args:
+        for f, line in rows:
+            print(f"{f}\t{line}")
+        return
+    for f in (MAIN_LOG, RUN_LOG):
+        mine = [line for g, line in rows if g == f]
+        if mine:
+            total = append(os.path.join(root, f), mine)
+            print(f"clog: {len(mine)} row(s) -> {f}, now {total} lines")
+
+
+def read_rows(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return [line.rstrip("\n").split("\t") for line in f if line.strip()]
+
+
+def cmd_tail(args, root):
+    rows = read_rows(os.path.join(root, RUN_LOG if "--runs" in args else MAIN_LOG))
+    n = int(opt(args, "-n") or 20)
+    p, cid, grep, since = opt(args, "--path"), opt(args, "--id"), opt(args, "--grep"), opt(args, "--since")
+    sel = [r for r in rows if len(r) == 17
+           and (not p or p in r[2])
+           and (not cid or cid in (r[4], r[5]))
+           and (not grep or grep.lower() in "\t".join(r).lower())
+           and (not since or r[0] >= since)]
+    keep = range(17) if "--wide" in args else [0, 1, 2, 4, 6, 9, 10, 14]
+    print("\t".join(FIELDS[i] for i in keep))
+    for r in sel[-n:]:
+        print("\t".join(r[i] for i in keep))
+    print(f"# {min(n, len(sel))} of {len(sel)} matching rows", file=sys.stderr)
+
+
+def cmd_invariants(args, root):
+    p = opt(args, "--path") or die("invariants needs --path")
+    rows = [r for r in read_rows(os.path.join(root, RUN_LOG if "--runs" in args else MAIN_LOG)) if len(r) == 17]
+    dead = {m for r in rows for m in re.findall(r"supersedes:(\S+)", r[16])}
+    seen = {}
+    for r in rows:
+        if p in r[2] and r[10] not in ("", "-"):
+            seen[r[10]] = (r[0], r[4])
+    for inv, (ts, cid) in sorted(seen.items(), key=lambda kv: kv[1][0], reverse=True):
+        print(f"{ts[:10]}\t{cid}\t{'SUPERSEDED ' if cid in dead else ''}{inv}")
+
+
+def problems(fields):
+    """Return a list of contract violations for one row (empty when valid)."""
+    if len(fields) != 17:
+        return [f"{len(fields)} fields"]
+    r = dict(zip(FIELDS, fields, strict=True))
+    bad = []
+    if not TS_RE.match(r["ts"]):
+        bad.append("ts")
+    for k, allowed in (("op", OPS), ("risk", RISKS), ("impact", IMPACTS)):
+        if r[k] not in allowed:
+            bad.append(k)
+    if not RESULT_RE.match(r["result"]):
+        bad.append("result")
+    if not r["path"]:
+        bad.append("path")
+    return bad
+
+
+def cmd_check(args, root):
+    found = 0
+    if "--staged" in args:
+        for f in (MAIN_LOG, RUN_LOG):
+            r = git(root, "diff", "--cached", "-U0", "--no-color", "--", f)
+            if not r or r.returncode:
+                continue
+            for line in r.stdout.splitlines():
+                if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
+                    bad = problems(line[1:].split("\t"))
+                    if bad:
+                        found += 1
+                        print(f"{f}: staged row: {', '.join(bad)}: {line[1:80]}")
+    else:
+        given = opt(args, "--file")
+        if given and not os.path.exists(given):
+            die(f"no log at {given}")
+        files = [given] if given else [os.path.join(root, MAIN_LOG), os.path.join(root, RUN_LOG)]
+        for f in files:
+            for n, fields in enumerate(read_rows(f), 1):
+                bad = problems(fields)
+                if bad:
+                    found += 1
+                    if found <= 20:
+                        print(f"{os.path.basename(f)}:{n}: {', '.join(bad)}")
+    if found:
+        print(f"clog check: {found} bad row(s). Write rows with `clog add`; fix old ones with `clog repair`.", file=sys.stderr)
+        sys.exit(1)
+    print("clog check: ok", file=sys.stderr)
+
+
+# ---------- repair: realign historical rows, never drop text ----------
+
+def is_res(v):
+    return bool(re.match(r"^(pass|fail|not[- ]run)\b", v.strip(), re.I))
+
+
+def repair_row(f, prev_ts):
+    codes = []
+    f = list(f)
+    if f and f[0] == "" and len(f) > 1 and f[1] in OPS and prev_ts:
+        f[0] = prev_ts
+        codes.append("ts-from-prev")
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?)(\+00:00)?$", f[0])
+    if m and not TS_RE.match(f[0]):
+        f[0] = m.group(1) + "Z"
+        codes.append("ts-normalized")
+    risk_at = [i for i in range(8, min(14, len(f) - 1)) if f[i] in RISKS and (f[i + 1] in IMPACTS or f[i + 1] in IMPACT_ALIAS)]
+    risk_at = risk_at or [i for i in range(8, min(14, len(f))) if f[i] in RISKS]
+    if not risk_at:
+        return None, ["no-risk-column"]
+    r = risk_at[0]
+    while r < 11:                       # older 16-field rows had no anchor column
+        f.insert(7, "-")
+        r += 1
+        codes.append("anchor-missing")
+    while r > 11:                       # an extra field in the free-text block
+        dash = next((i for i in range(7, r - 1) if f[i] == "-" and f[i + 1] == "-"), None)
+        if dash is not None:
+            del f[dash]
+            codes.append("dup-dash")
+        else:
+            f[9:11] = [f[9] + " ; " + f[10]]
+            codes.append("merged-after")
+        r -= 1
+    head, t = f[:11], f[11:]
+    if len(t) < 2:
+        return None, ["short-tail"]
+    if t[1] not in IMPACTS:
+        if t[1] in IMPACT_ALIAS:
+            t[1] = IMPACT_ALIAS[t[1]]
+            codes.append("impact-mapped")
+        elif len(t) > 2 and is_res(t[2]):          # impact column holds the verify text
+            t.insert(1, infer_impact(head[2]))
+            codes.append("impact-inferred")
+        else:                                       # impact column holds extra verify text
+            t[1:3] = [infer_impact(head[2]), t[1] + " ; " + (t[2] if len(t) > 2 else "")]
+            codes.append("impact-inferred")
+    if len(t) < 4 or not is_res(t[3]):
+        if len(t) > 2 and is_res(t[2]):
+            t.insert(2, "-")
+            codes.append("verify-missing")
+        elif len(t) > 4 and is_res(t[4]):
+            t[2:4] = [t[2] + " ; " + t[3]]
+            codes.append("merged-verify")
+    while len(t) < 4:
+        t.append("")
+    res, t[2] = normalize_result(t[3], t[2])
+    if res is None:                     # free-text outcome: keep it in verify
+        res = "fail" if t[3].strip().lower().startswith("partial") else "not-run:see-verify"
+        t[2] = (t[2] + " => " + t[3]).strip(" =>")
+        codes.append("result-unknown")
+    elif res != t[3]:
+        codes.append("result-normalized")
+    t[3] = res
+    rest = t[4:]
+    while len(rest) > 2 and rest[-1] == "":
+        rest.pop()
+    if len(rest) > 2:
+        rest = [rest[0], " | ".join(x for x in rest[1:] if x)]
+        codes.append("merged-comment")
+    while len(rest) < 2:
+        rest.append("-" if not rest else "")
+    out = head + t[:4] + rest
+    if codes:
+        out[16] = (out[16] + " " if out[16] else "") + "repaired:" + ",".join(dict.fromkeys(codes))
+    return out, codes
+
+
+def cmd_repair(args, root):
+    path = opt(args, "--file") or os.path.join(root, MAIN_LOG)
+    if not os.path.exists(path):
+        die(f"no log at {path}")
+    with open(path, "rb") as fh:
+        original = fh.read()
+    lines = original.decode("utf-8", errors="replace").split("\n")
+    joined, codes_count, fixed, unfixable, prev_ts = [], {}, 0, [], ""
+    for line in lines:                  # rejoin rows split by a raw newline
+        if not line.strip():
+            continue
+        if joined and not re.match(r"^\d{4}-\d\d-\d\d", line) and not re.match(r"^\t[ADMR]\t", line):
+            joined[-1] = (joined[-1][0] + " " + line, True)
+        else:
+            joined.append((line, False))
+    out = []
+    for n, (line, was_split) in enumerate(joined, 1):
+        f = line.split("\t")
+        if not problems(f) and not was_split:
+            out.append(line)
+            prev_ts = f[0]
+            continue
+        new, codes = repair_row(f, prev_ts)
+        if was_split and new:
+            tag = new[16]
+            new[16] = tag.replace("repaired:", "repaired:joined-line,") if "repaired:" in tag else (tag + " repaired:joined-line").strip()
+            codes = ["joined-line"] + codes
+        if new is None or problems(new):
+            unfixable.append((n, codes or problems(new or f)))
+            out.append(line)
+            continue
+        fixed += 1
+        for c in codes:
+            codes_count[c] = codes_count.get(c, 0) + 1
+        out.append("\t".join(new))
+        prev_ts = new[0]
+    print(f"{os.path.basename(os.path.dirname(path))}: {len(joined)} rows, {fixed} repaired, {len(unfixable)} left as is")
+    for c, k in sorted(codes_count.items(), key=lambda x: -x[1]):
+        print(f"  {k:5d} {c}")
+    for n, c in unfixable[:10]:
+        print(f"  unfixable row {n}: {c}")
+    if "--apply" not in args:
+        print("  dry run; add --apply to write (a backup is taken first)")
+        return
+    if not fixed:
+        return
+    backup_dir = os.path.join(HOME, ".claude", "backups", "clog")
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(os.path.dirname(os.path.abspath(path))))
+    backup = os.path.join(backup_dir, f"{name}{os.path.basename(path)}.{stamp}.bak")
+    with open(backup, "wb") as b:
+        b.write(original)
+    data = ("\n".join(out) + "\n").encode()
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.fstat(fd).st_size != len(original):
+            die("log changed while repairing; nothing written, rerun", 1)
+        os.lseek(fd, 0, 0)
+        os.ftruncate(fd, 0)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    print(f"  written; backup {backup.replace(HOME, '~')}")
+
+
+def cmd_schema(_args, _root):
+    print(__doc__.strip())
+    print("\nfields (tab-separated, in order): " + " ".join(FIELDS))
+    print(f"required in add: {' '.join(REQUIRED)}; extra keys: supersedes=<change_id>, log=main|runs")
+    print(f"op {'|'.join(OPS)}  risk {'|'.join(RISKS)}  impact {'|'.join(IMPACTS)}  result pass|fail|not-run:<reason>")
+    print("defaults: ts now, op from git, risk low, impact from path, change_id shared per call, others '-'")
+    print(f"routing: impact=data under a runs/ folder goes to {RUN_LOG}; everything else to {MAIN_LOG}")
+
+
+def opt(args, name):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return args[i + 1]
+        die(f"{name} needs a value")
+    return None
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd = args[0]
+    root = find_root(opt(args, "--root") or os.getcwd())
+    table = {"add": cmd_add, "tail": cmd_tail, "invariants": cmd_invariants,
+             "check": cmd_check, "repair": cmd_repair, "schema": cmd_schema}
+    if cmd not in table:
+        die(f"unknown command {cmd!r}; try: {' '.join(table)}")
+    table[cmd](args[1:], root)
+
+
+if __name__ == "__main__":
+    main()
